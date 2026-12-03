@@ -49,6 +49,10 @@ BULL_SCALE_OUT_ATR = 2.0
 DEFENSIVE_TARGET_ATR = 3.0
 DEFENSIVE_SCALE_OUT_ATR = 1.5
 PAPER_TIME_STOP_SESSIONS = 12
+ACTIVE_PORTFOLIO_TIME_STOP_SESSIONS = 10
+ACTIVE_PORTFOLIO_TARGET_ATR = 2.5
+ACTIVE_PORTFOLIO_BREAKEVEN_TRIGGER_ATR = 1.5
+ACTIVE_PORTFOLIO_BREAKEVEN_OFFSET = 1.0
 LIMITED_MODE_TOP_N = 3
 LIMITED_MODE_PRICE_CEILING = 1000.0
 LIMITED_MODE_DEFAULT_BUDGET = 16500.0
@@ -257,7 +261,7 @@ def market_risk_parameters(market_regime: str) -> tuple[float, float]:
 
 
 def evaluate_active_holding(ticker: str, entry_price: float, entry_date) -> dict:
-    """Calculate fixed entry-ATR stop/target and the next-open portfolio command."""
+    """Evaluate the local Active Portfolio v2 exit rules from entry-anchored ATR."""
     symbol = ticker.strip().upper()
     if symbol and "." not in symbol:
         symbol = f"{symbol}.NS"
@@ -284,45 +288,67 @@ def evaluate_active_holding(ticker: str, entry_price: float, entry_date) -> dict
         raise ValueError("Nifty 50 history is too short to determine the regime at entry.")
     regime_date = nifty_before_entry.index[-1]
     regime = "Bull" if nifty_before_entry.iloc[-1] > nifty_sma200.loc[regime_date] else "Defensive"
-    target_multiple = LIMITED_MODE_TARGET_ATR
-
-    fixed_stop = float(entry_price) - ATR_STOP_MULTIPLE * entry_atr
+    target_multiple = ACTIVE_PORTFOLIO_TARGET_ATR
+    initial_stop = float(entry_price) - ATR_STOP_MULTIPLE * entry_atr
+    breakeven_trigger = float(entry_price) + ACTIVE_PORTFOLIO_BREAKEVEN_TRIGGER_ATR * entry_atr
+    breakeven_stop = float(entry_price) + ACTIVE_PORTFOLIO_BREAKEVEN_OFFSET
     fixed_target = float(entry_price) + target_multiple * entry_atr
     bars_since_entry = history.loc[history.index.normalize() >= entry_ts]
-    sessions_held = len(bars_since_entry)
+    sessions_held = min(len(bars_since_entry), ACTIVE_PORTFOLIO_TIME_STOP_SESSIONS)
     outcome = "HOLD"
     outcome_date = None
+    breakeven_active = False
+    breakeven_move_date = None
+    active_stop = initial_stop
 
-    # Intraday order is unknowable from daily candles. If a candle touches both
-    # levels, conservatively treat the hard stop as having triggered first.
-    for bar_date, bar in bars_since_entry.iterrows():
+    # On each session, apply the stop that was active before that session opened.
+    # A qualifying close moves the stop for the following session only.
+    evaluated_bars = bars_since_entry.iloc[:ACTIVE_PORTFOLIO_TIME_STOP_SESSIONS]
+    for bar_date, bar in evaluated_bars.iterrows():
         open_price = float(bar["Open"])
         low = float(bar["Low"])
         high = float(bar["High"])
-        if open_price <= fixed_stop:
+        if open_price <= active_stop:
             outcome, outcome_date = "STOP HIT", pd.Timestamp(bar_date)
             break
         if open_price >= fixed_target:
             outcome, outcome_date = "TARGET HIT", pd.Timestamp(bar_date)
             break
-        if low <= fixed_stop:
+        if low <= active_stop:
             outcome, outcome_date = "STOP HIT", pd.Timestamp(bar_date)
             break
         if high >= fixed_target:
             outcome, outcome_date = "TARGET HIT", pd.Timestamp(bar_date)
             break
-    if outcome == "HOLD" and sessions_held >= PAPER_TIME_STOP_SESSIONS:
+        if not breakeven_active and float(bar["Close"]) >= breakeven_trigger:
+            breakeven_active = True
+            breakeven_move_date = pd.Timestamp(bar_date)
+            active_stop = breakeven_stop
+
+    time_stop_date = (
+        pd.Timestamp(evaluated_bars.index[-1])
+        if len(evaluated_bars) >= ACTIVE_PORTFOLIO_TIME_STOP_SESSIONS
+        else None
+    )
+    if outcome == "HOLD" and time_stop_date is not None:
         outcome = "TIME STOP"
+    elif outcome == "HOLD" and breakeven_active and breakeven_move_date == latest_date:
+        outcome = "MOVE STOP"
 
     current_close = float(latest["Close"])
     if outcome == "STOP HIT":
-        command = f"🚨 STOP HIT — Price crossed the 2×ATR risk level ({money(fixed_stop)}) on {outcome_date:%d %b %Y}. Check whether your broker GTC stop triggered."
+        stop_kind = "breakeven GTT" if breakeven_active else "initial 2×ATR GTT"
+        command = f"🚨 STOP HIT — Price crossed the {stop_kind} ({money(active_stop)}) on {outcome_date:%d %b %Y}. Check your broker execution."
     elif outcome == "TARGET HIT":
-        command = f"🎯 TARGET HIT — Stock reached +{target_multiple:.0f}×ATR ({money(fixed_target)}) on {outcome_date:%d %b %Y}. Close the position and book profit if your broker order has not already filled."
+        command = f"🎯 TARGET HIT — Stock reached +{target_multiple:.1f}×ATR ({money(fixed_target)}) on {outcome_date:%d %b %Y}. Close the full position if your broker limit has not already filled."
     elif outcome == "TIME STOP":
-        command = f"⏱️ TIME STOP — The trade reached {PAPER_TIME_STOP_SESSIONS} trading sessions. The plan calls for a market exit at the next open."
+        command = f"⏱️ TIME STOP — Day {ACTIVE_PORTFOLIO_TIME_STOP_SESSIONS} closed on {time_stop_date:%d %b %Y} without a stop or target. Exit at that close; if it has passed, exit at the next available opportunity."
+    elif outcome == "MOVE STOP":
+        command = f"🛡️ MOVE GTT STOP — Today's close reached +{ACTIVE_PORTFOLIO_BREAKEVEN_TRIGGER_ATR:.1f}×ATR ({money(breakeven_trigger)}). Raise your stop from {money(initial_stop)} to breakeven at {money(breakeven_stop)} for the full position. Keep the +{target_multiple:.1f}×ATR target at {money(fixed_target)}."
+    elif breakeven_active:
+        command = f"✅ HOLD — Breakeven GTT stop should be at {money(breakeven_stop)} (Entry + ₹{ACTIVE_PORTFOLIO_BREAKEVEN_OFFSET:.0f}); maintain the +{target_multiple:.1f}×ATR sell limit at {money(fixed_target)}."
     else:
-        command = f"✅ HOLD — Current close is within the bracket. Maintain GTC Stop at {money(fixed_stop)} and GTC Sell Limit at {money(fixed_target)} for the full position."
+        command = f"✅ HOLD — Maintain the initial 2×ATR GTT stop at {money(initial_stop)} and +{target_multiple:.1f}×ATR sell limit at {money(fixed_target)} for the full position."
 
     return {
         "Ticker": symbol,
@@ -332,7 +358,11 @@ def evaluate_active_holding(ticker: str, entry_price: float, entry_date) -> dict
         "As of": latest_date.date(),
         "Entry ATR": entry_atr,
         "Regime at Entry": regime,
-        "Hard Stop": fixed_stop,
+        "Hard Stop": active_stop,
+        "Initial Stop": initial_stop,
+        "Breakeven Trigger": breakeven_trigger,
+        "Breakeven Stop": breakeven_stop,
+        "Breakeven Active": breakeven_active,
         "Final Target": fixed_target,
         "Sessions": sessions_held,
         "Status": outcome,
@@ -373,7 +403,8 @@ def render_active_portfolio() -> None:
 
     st.caption(
         "Enter your ticker, actual filled price, and buy date, then press Add to portfolio. "
-        "The row is saved on this computer immediately. Use Remove to stop tracking a position."
+        "The row is saved on this computer immediately. Active Portfolio uses a fixed 2×ATR initial stop, +2.5×ATR target, "
+        "a +1.5×ATR daily-close breakeven prompt, and a 10-session time stop. Use Remove to stop tracking a position."
     )
     if "active_portfolio_positions" not in st.session_state:
         try:
@@ -472,9 +503,9 @@ def render_active_portfolio() -> None:
             detail = st.columns(5)
             detail[0].metric("Entry", money(position["Entry Price"]))
             detail[1].metric("Current close", money(position["Current Close"]))
-            detail[2].metric("2×ATR stop", money(position["Hard Stop"]))
-            detail[3].metric("3×ATR target", money(position["Final Target"]))
-            detail[4].metric("Sessions", f"{position['Sessions']}/{PAPER_TIME_STOP_SESSIONS}")
+            detail[2].metric("Current GTT stop", money(position["Hard Stop"]))
+            detail[3].metric("2.5×ATR target", money(position["Final Target"]))
+            detail[4].metric("Sessions", f"{position['Sessions']}/{ACTIVE_PORTFOLIO_TIME_STOP_SESSIONS}")
             st.caption(f"Daily data through {position['As of']} · Regime at entry: {position['Regime at Entry']}")
         st.divider()
 
@@ -1558,7 +1589,7 @@ def main() -> None:
                 f"**Strict rules:** Also requires Close > SMA20 > SMA50 > SMA200, MACD > signal, volume ≥1.2× its 20-day average, ADX ≥{ADX_MINIMUM:.0f}, positive CMF, Bollinger %B ≤1.10, and the selected Sharpe/drawdown/P/E filters to pass.\n\n"
                 f"**Market regime:** Nifty 50 above its 200-day SMA selects Bull mode (sell 50% at +2 × ATR, move the remaining stop to entry, and keep a +4 × ATR final target). At or below its 200-day SMA selects Defensive mode (sell 50% at +1.5 × ATR, move the remaining stop to entry, and keep a +3 × ATR final target). If index data is unavailable, BUY setups are paused.\n\n"
                 "**Paper trade management:** A BUY queues a virtual entry at the next daily open. At entry, the initial stop is fixed at entry − 2 × the signal day's ATR. The regime-specific 50% scale-out and final target are locked from the signal-day Nifty regime; after scale-out, the remaining stop moves to entry. If the trade is still open at the close of session 12, an exit is queued for the next session open. If stop and target are both touched in one daily candle, the stop is assumed first; gaps through a stop are filled at the open. A SELL signal also queues an exit for the next session open. This is a session-only paper log, not a brokerage position or an order.\n\n"
-                "**Active Portfolio:** Personal entry prices and dates are available only in the local copy on your computer; the public link disables this tab. The local ledger auto-saves to a project-folder JSON file that is ignored by Git. The app calculates the fixed 2×ATR stop and 3×ATR target from each entry and shows the 12-session action prompt. It never accesses your broker account or places orders.\n\n"
+                "**Active Portfolio:** Personal entry prices and dates are available only in the local copy on your computer; the public link disables this tab. The local ledger auto-saves to a project-folder JSON file that is ignored by Git. For each entry, the app anchors ATR to the last candle before entry, keeps the initial stop at entry − 2×ATR, and sets the full-position target at entry + 2.5×ATR. After a daily close reaches entry + 1.5×ATR, it prompts you to raise the GTT stop to entry + ₹1 for the following session. If neither price level exits the trade, it flags an exit at the close of session 10. It never accesses your broker account or places orders.\n\n"
                 "In Strict rules mode, BUY requires both the common score/RSI entry gate and all strict indicator checks. **HOLD** means long-term trend and momentum are positive but one or more BUY checks fail. **SELL** is a review flag; in score mode it reflects a bearish indicator balance, while in strict mode it requires price < SMA50, MACD < signal, ADX ≥20, and CMF <0. Insufficient required data is reported as an error. The displayed 1Y Sharpe and drawdown are historical stock statistics, not a strategy backtest."
             )
             st.write("Indicators: SMA 20/50/200, Wilder RSI(14), MACD(12, 26, 9), ATR(14), Bollinger Bands(20, 2), ADX(14), CMF(20), 20-day average volume, trailing P/E, and one-year historical stock Sharpe/max drawdown.")
